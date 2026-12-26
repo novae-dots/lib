@@ -3,7 +3,9 @@
 #include <qdiriterator.h>
 #include <qfile.h>
 #include <qfileinfo.h>
+#include <qlocalserver.h>
 #include <qlockfile.h>
+#include <qscopeguard.h>
 #include <qstandardpaths.h>
 #include <qtemporarydir.h>
 #include <qtest.h>
@@ -234,6 +236,41 @@ private slots:
         theme::Theme(scheme()).apply().waitForFinished();
 
         QCOMPARE(readFile(out).trimmed(), u"default"_s);
+    }
+
+    void refreshesOnlyRunningBrowsers() {
+        const auto bin = m_root.filePath(u"bin"_s);
+        const auto out = m_root.filePath(u"brave-args.txt"_s);
+        const auto addCommand = [&bin](const QString& name, const QByteArray& body) {
+            const auto path = bin + u'/' + name;
+            writeFile(path, "#!/bin/sh\n" + body);
+            return QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        };
+        QVERIFY(addCommand(u"sudo"_s, "exit 0\n"));
+        QVERIFY(addCommand(u"brave"_s, "echo \"$@\" > '" + out.toUtf8() + "'\n"));
+
+        const auto path = qgetenv("PATH");
+        const auto restore = qScopeGuard([&path] {
+            qputenv("PATH", path);
+        });
+        qputenv("PATH", bin.toUtf8());
+        QVERIFY(config::Config::instance().setValue(u"theme.targets.chromium", true));
+
+        const auto profile = m_root.filePath(u"config/BraveSoftware/Brave-Browser"_s);
+        const auto socket = m_root.filePath(u"brave.sock"_s);
+        QVERIFY(QDir().mkpath(profile));
+        QVERIFY(QFile::link(socket, profile + u"/SingletonSocket"_s));
+
+        // A link left behind by a browser that is gone
+        writeFile(socket, "");
+        theme::Theme(scheme()).apply().waitForFinished();
+        QVERIFY(!QFileInfo::exists(out));
+
+        QVERIFY(QFile::remove(socket));
+        QLocalServer server;
+        QVERIFY(server.listen(socket));
+        theme::Theme(scheme()).apply().waitForFinished();
+        QCOMPARE(readFile(out).trimmed(), u"--refresh-platform-policy --no-startup-window"_s);
     }
 
     void appliesNewestStateOnceLockIsReleased() {
